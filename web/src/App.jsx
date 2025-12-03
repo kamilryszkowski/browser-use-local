@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:4000'
 const LOCAL_KEY = 'browserAgentConversations'
+const SETTINGS_KEY = 'browserAgentSettings'
 
 const TABS = {
   CHAT: 'chat',
@@ -46,26 +47,51 @@ function App() {
   const [messageInput, setMessageInput] = useState('')
   const [error, setError] = useState(null)
 
-  const [settings, setSettings] = useState({
-    model: 'qwen3-vl',
-    apiKey: '',
-    baseUrl: 'http://localhost:1234/v1',
-    windowSize: { width: 1200, height: 900 },
-    timeoutMs: 120000,
-    maxSteps: 20,
-    headless: true,
+  const [settings, setSettings] = useState(() => {
+    try {
+      const saved = window.localStorage.getItem(SETTINGS_KEY)
+      if (!saved) {
+        return {
+          model: 'qwen3-vl',
+          apiKey: '',
+          baseUrl: 'http://localhost:1234/v1',
+          windowSize: { width: 1200, height: 900 },
+          timeoutMs: 120000,
+          maxSteps: 20,
+          headless: true,
+        }
+      }
+      return JSON.parse(saved)
+    } catch {
+      return {
+        model: 'qwen3-vl',
+        apiKey: '',
+        baseUrl: 'http://localhost:1234/v1',
+        windowSize: { width: 1200, height: 900 },
+        timeoutMs: 120000,
+        maxSteps: 20,
+        headless: true,
+      }
+    }
   })
   const [isSavingSettings, setIsSavingSettings] = useState(false)
 
   useEffect(() => {
-    fetchSettings()
-    fetchConversations(true)
+    // If we have no conversations yet, create one locally.
+    if (!conversations || conversations.length === 0) {
+      handleNewConversation()
+    } else if (!currentConversationId) {
+      setCurrentConversationId(conversations[0].id)
+    }
   }, [])
 
   useEffect(() => {
     if (!currentConversationId) return
-    fetchConversation(currentConversationId)
-  }, [currentConversationId])
+    const found = conversations.find((c) => c.id === currentConversationId)
+    if (found && !currentConversation) {
+      setCurrentConversation(found)
+    }
+  }, [currentConversationId, conversations, currentConversation])
 
   useEffect(() => {
     try {
@@ -80,6 +106,14 @@ function App() {
     }
   }, [conversations, currentConversationId, currentConversation])
 
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings))
+    } catch {
+      // ignore persistence errors
+    }
+  }, [settings])
+
   async function fetchJson(url, options = {}) {
     const res = await fetch(url, options)
     const data = await res.json().catch(() => null)
@@ -89,68 +123,20 @@ function App() {
     return data
   }
 
-  async function fetchSettings() {
-    try {
-      const data = await fetchJson(`${API_BASE}/api/settings`)
-      setSettings(data)
-    } catch (e) {
-      console.error(e)
-      setError(e.message)
-    }
-  }
-
-  async function fetchConversations(autoSelect = false) {
-    try {
-      const data = await fetchJson(`${API_BASE}/api/conversations`)
-      setConversations(data)
-
-      if (autoSelect) {
-        if (!data || data.length === 0) {
-          await handleNewConversation()
-        } else {
-          setCurrentConversationId(data[0].id)
-        }
-      }
-    } catch (e) {
-      console.error(e)
-      setError(e.message)
-    }
-  }
-
-  async function fetchConversation(id) {
-    setIsLoadingConversation(true)
-    setError(null)
-    try {
-      const data = await fetchJson(`${API_BASE}/api/conversations/${id}`)
-      setCurrentConversation(data)
-    } catch (e) {
-      console.error(e)
-      setError(e.message)
-    } finally {
-      setIsLoadingConversation(false)
-    }
-  }
-
   async function handleNewConversation() {
-    setError(null)
-    try {
-      const convo = await fetchJson(`${API_BASE}/api/conversations`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
-      })
-      setConversations((prev) => [{
-        id: convo.id,
-        createdAt: convo.createdAt,
-        lastRunStatus: convo.lastRunStatus,
-        title: convo.messages?.[0]?.content?.slice(0, 80) || 'New conversation',
-      }, ...prev])
-      setCurrentConversationId(convo.id)
-      setCurrentConversation(convo)
-    } catch (e) {
-      console.error(e)
-      setError(e.message)
+    const now = new Date().toISOString()
+    const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+    const convo = {
+      id,
+      createdAt: now,
+      messages: [],
+      lastRunStatus: 'idle',
+      lastError: null,
+      title: 'New conversation',
     }
+    setConversations((prev) => [convo, ...prev])
+    setCurrentConversationId(id)
+    setCurrentConversation(convo)
   }
 
   async function handleSendMessage(e) {
@@ -158,31 +144,89 @@ function App() {
     const content = messageInput.trim()
     if (!content || !currentConversationId || isSending) return
 
+    // Optimistically append the user message and clear the input
+    const optimisticMessage = {
+      role: 'user',
+      content,
+      createdAt: new Date().toISOString(),
+    }
+
+    setCurrentConversation((prev) => {
+      if (!prev) {
+        return {
+          id: currentConversationId,
+          createdAt: new Date().toISOString(),
+          messages: [optimisticMessage],
+          lastRunStatus: 'running',
+          lastError: null,
+        }
+      }
+      return {
+        ...prev,
+        lastRunStatus: 'running',
+        lastError: null,
+        messages: [...(prev.messages || []), optimisticMessage],
+      }
+    })
+    setMessageInput('')
+
     setIsSending(true)
     setError(null)
     try {
-      const updated = await fetchJson(`${API_BASE}/api/conversations/${currentConversationId}/messages`, {
+      const convoForMessages = currentConversation && currentConversation.id === currentConversationId
+        ? currentConversation
+        : conversations.find((c) => c.id === currentConversationId)
+
+      const msgList = (convoForMessages?.messages || []).concat(optimisticMessage)
+
+      const data = await fetchJson(`${API_BASE}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content }),
+        body: JSON.stringify({ messages: msgList }),
       })
-      setCurrentConversation(updated)
-      setMessageInput('')
+
+      const assistantMessage = {
+        role: 'assistant',
+        content: data.reply || '',
+        createdAt: new Date().toISOString(),
+      }
+
+      setCurrentConversation((prev) => {
+        const base = prev && prev.id === currentConversationId ? prev : convoForMessages
+        if (!base) return prev
+        return {
+          ...base,
+          lastRunStatus: 'completed',
+          messages: msgList.concat(assistantMessage),
+        }
+      })
+
       setConversations((prev) => {
-        const map = new Map(prev.map((c) => [c.id, c]))
-        map.set(updated.id, {
-          id: updated.id,
-          createdAt: updated.createdAt,
-          lastRunStatus: updated.lastRunStatus,
-          title: updated.messages?.[0]?.content?.slice(0, 80) || 'New conversation',
+        return prev.map((c) => {
+          if (c.id !== currentConversationId) return c
+          return {
+            ...c,
+            lastRunStatus: 'completed',
+            title: (c.title === 'New conversation' && msgList[0]?.content)
+              ? msgList[0].content.slice(0, 80)
+              : c.title,
+          }
         })
-        return Array.from(map.values()).sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
       })
     } catch (e) {
       console.error(e)
       setError(e.message)
+      setCurrentConversation((prev) => (prev ? { ...prev, lastRunStatus: 'error' } : prev))
+      setConversations((prev) => prev.map((c) => (c.id === currentConversationId ? { ...c, lastRunStatus: 'error' } : c)))
     } finally {
       setIsSending(false)
+    }
+  }
+
+  function handleTextareaKeyDown(e) {
+    if (e.key === 'Enter' && e.metaKey) {
+      // Cmd+Enter on macOS (or Meta+Enter) should send
+      handleSendMessage(e)
     }
   }
 
@@ -200,12 +244,7 @@ function App() {
         timeoutMs: Number(settings.timeoutMs) || 120000,
         maxSteps: Number(settings.maxSteps) || 20,
       }
-      const updated = await fetchJson(`${API_BASE}/api/settings`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      })
-      setSettings(updated)
+      setSettings(payload)
     } catch (e) {
       console.error(e)
       setError(e.message)
@@ -361,6 +400,7 @@ function App() {
                   }
                   value={messageInput}
                   onChange={(e) => setMessageInput(e.target.value)}
+                  onKeyDown={handleTextareaKeyDown}
                   disabled={!currentConversationId || isSending}
                 />
                 <button

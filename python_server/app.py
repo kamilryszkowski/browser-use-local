@@ -1,5 +1,4 @@
 import asyncio
-import uuid
 from datetime import datetime
 
 from flask import Flask, jsonify, request
@@ -21,33 +20,9 @@ settings = {
     "headless": True,
 }
 
-# In-memory conversations
-conversations = {}
-
 
 def now_iso() -> str:
     return datetime.utcnow().isoformat() + "Z"
-
-
-def create_conversation(initial_message: str | None):
-    conv_id = uuid.uuid4().hex
-    convo = {
-        "id": conv_id,
-        "createdAt": now_iso(),
-        "messages": [],
-        "lastRunStatus": "idle",
-        "lastError": None,
-    }
-    if initial_message and initial_message.strip():
-        convo["messages"].append(
-            {
-                "role": "user",
-                "content": initial_message.strip(),
-                "createdAt": now_iso(),
-            }
-        )
-    conversations[conv_id] = convo
-    return convo
 
 
 async def run_agent(task: str) -> str:
@@ -78,25 +53,29 @@ async def run_agent(task: str) -> str:
     result = await agent.run()
 
     # Normalise result to a concise final answer string for the frontend.
-    # browser_use typically returns an AgentHistoryList-like object with
-    # an "all_results" list of ActionResult entries. The final answer
-    # lives in the last entry where is_done is True, in extracted_content.
+    # Case 1: structured AgentHistoryList object with .all_results
     try:
         all_results = getattr(result, "all_results", None)
         if isinstance(all_results, list) and all_results:
-            # Prefer the last item where is_done is True, otherwise the last item.
             done_items = [r for r in all_results if getattr(r, "is_done", False)]
             final = done_items[-1] if done_items else all_results[-1]
             extracted = getattr(final, "extracted_content", None)
             if isinstance(extracted, str) and extracted.strip():
                 return extracted.strip()
     except Exception:
-        # Fall back to generic handling below if any structure assumptions fail.
         pass
 
-    # Fallbacks: plain string or generic stringification.
-    if isinstance(result, str):
-        return result
+    # Case 2: result is already a stringified AgentHistoryList. Parse the
+    # last ActionResult with is_done=True and grab its extracted_content.
+    import re
+
+    text = result if isinstance(result, str) else repr(result)
+    pattern = r"ActionResult\(is_done=True.*?extracted_content='([^']+)'"
+    matches = re.findall(pattern, text, flags=re.DOTALL)
+    if matches:
+        return matches[-1].strip()
+
+    # Fallback: plain string representation.
     return str(result)
 
 
@@ -105,102 +84,55 @@ def health():
     return jsonify({"ok": True})
 
 
-# SETTINGS ROUTES
-@app.get("/api/settings")
-def get_settings():
-    return jsonify(settings)
+@app.post("/api/chat")
+def chat_single_turn():
+    """Stateless chat endpoint.
 
-
-@app.put("/api/settings")
-def update_settings():
-    global settings
-    body = request.get_json(silent=True) or {}
-
-    # Merge nested windowSize
-    window_size = settings.get("windowSize", {}).copy()
-    window_size.update((body.get("windowSize") or {}))
-
-    settings.update(body)
-    settings["windowSize"] = window_size
-
-    # Normalise numeric fields
-    try:
-        settings["timeoutMs"] = int(settings.get("timeoutMs", 120000))
-    except (TypeError, ValueError):
-        settings["timeoutMs"] = 120000
-
-    try:
-        settings["maxSteps"] = int(settings.get("maxSteps", 20))
-    except (TypeError, ValueError):
-        settings["maxSteps"] = 20
-
-    return jsonify(settings)
-
-
-# CONVERSATIONS ROUTES
-@app.get("/api/conversations")
-def list_conversations():
-    items = []
-    for convo in conversations.values():
-        items.append(
-            {
-                "id": convo["id"],
-                "createdAt": convo["createdAt"],
-                "lastRunStatus": convo["lastRunStatus"],
-                "title": (convo["messages"][0]["content"][:80] if convo["messages"] else "New conversation"),
-            }
-        )
-    items.sort(key=lambda c: c["createdAt"], reverse=True)
-    return jsonify(items)
-
-
-@app.post("/api/conversations")
-def create_conversation_route():
-    body = request.get_json(silent=True) or {}
-    initial_message = body.get("initialMessage")
-    convo = create_conversation(initial_message)
-    return jsonify(convo), 201
-
-
-@app.get("/api/conversations/<conv_id>")
-def get_conversation(conv_id: str):
-    convo = conversations.get(conv_id)
-    if not convo:
-        return jsonify({"error": "Conversation not found"}), 404
-    return jsonify(convo)
-
-
-@app.post("/api/conversations/<conv_id>/messages")
-def add_message(conv_id: str):
-    convo = conversations.get(conv_id)
-    if not convo:
-        return jsonify({"error": "Conversation not found"}), 404
+    Expects a JSON body like {"messages": [{"role": "user"|"assistant", "content": "..."}, ...]}.
+    We take the latest user message as the task (optionally with context) and
+    return {"reply": "..."} with only the final answer text.
+    """
 
     body = request.get_json(silent=True) or {}
-    content = (body.get("content") or "").strip()
+    messages = body.get("messages") or []
+    if not isinstance(messages, list) or not messages:
+        return jsonify({"error": "messages list is required"}), 400
+
+    # Find the last user message; if none, fall back to the last message.
+    last_user = None
+    for msg in messages:
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            last_user = msg
+    base_msg = last_user or messages[-1]
+    content = (base_msg.get("content") or "").strip() if isinstance(base_msg, dict) else ""
     if not content:
-        return jsonify({"error": "Content is required"}), 400
+        return jsonify({"error": "Last message has no content"}), 400
 
-    user_msg = {"role": "user", "content": content, "createdAt": now_iso()}
-    convo["messages"].append(user_msg)
-    convo["lastRunStatus"] = "running"
-    convo["lastError"] = None
+    # Optionally include brief context from previous messages.
+    history_prefix = ""
+    if len(messages) > 1:
+        try:
+            rendered = []
+            for m in messages[-6:]:  # keep last few turns to limit length
+                if not isinstance(m, dict):
+                    continue
+                role = m.get("role") or "user"
+                c = (m.get("content") or "").strip()
+                if not c:
+                    continue
+                rendered.append(f"{role}: {c}")
+            if rendered:
+                history_prefix = "Previous conversation (for context):\n" + "\n".join(rendered) + "\n\n"
+        except Exception:
+            history_prefix = ""
+
+    task = f"{history_prefix}User's current request: {content}"
 
     try:
-        # Block the Flask request while we run the async agent.
-        result_text = asyncio.run(run_agent(content))
-        assistant_msg = {
-            "role": "assistant",
-            "content": result_text,
-            "createdAt": now_iso(),
-        }
-        convo["messages"].append(assistant_msg)
-        convo["lastRunStatus"] = "completed"
-        return jsonify(convo)
+        reply_text = asyncio.run(run_agent(task))
+        return jsonify({"reply": reply_text})
     except Exception as exc:  # noqa: BLE001
-        convo["lastRunStatus"] = "error"
-        convo["lastError"] = str(exc)
-        return jsonify({"error": "Agent run failed", "details": convo["lastError"]}), 500
+        return jsonify({"error": "Agent run failed", "details": str(exc)}), 500
 
 
 if __name__ == "__main__":
